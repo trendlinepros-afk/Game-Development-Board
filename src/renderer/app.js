@@ -387,7 +387,7 @@
   }
 
   function updateFormatBar(sel) {
-    sel = sel || { textItems: boardView.selectedTextItems() };
+    sel = sel || { textItems: boardView.selectedStyleItems() };
     if (typeof renderDrawbar === 'function' && document.getElementById('drawbar')) try { renderDrawbar(); } catch { /* during init */ }
     const items = sel.textItems || [];
     const has = items.length > 0 && !!state.current;
@@ -469,6 +469,11 @@
     if (!state.current) return;
     const c = boardView.viewportCenter();
     boardView.addText({ x: c.x - 160, y: c.y - 20 });
+  });
+  $('#addChecklistBtn').addEventListener('click', () => {
+    if (!state.current) return;
+    const c = boardView.viewportCenter();
+    boardView.addChecklist({ x: c.x - 150, y: c.y - 60 });
   });
   async function pickImages() {
     if (!state.current) return;

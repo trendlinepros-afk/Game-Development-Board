@@ -380,7 +380,9 @@ class BoardStore extends EventEmitter {
         let data;
         try { data = this.readBoard(game.name, b.name); } catch { continue; }
         for (const it of data.items) {
-          const text = it.type === 'text' ? (it.text || htmlToText(it.html)) : (it.caption || '');
+          const text = it.type === 'text' ? (it.text || htmlToText(it.html))
+            : it.type === 'checklist' ? [it.title || '', ...(it.rows || []).map((r) => `${r.done ? '[x]' : '[ ]'} ${r.text}`)].join('\n')
+              : (it.caption || '');
           const idx = text.toLowerCase().indexOf(q);
           if (idx >= 0) {
             const start = Math.max(0, idx - 60);

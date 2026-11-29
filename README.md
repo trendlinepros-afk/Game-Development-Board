@@ -30,6 +30,7 @@ https://github.com/trendlinepros-afk/Game-Development-Board/releases/latest/down
 | Duplicate / delete | `Ctrl+D` / `Delete` |
 | Copy an image back out | Select it and press `Ctrl+C` |
 | Dark mode | Sun/moon button at the top of the sidebar |
+| Checklist | Checklist button in the toolbar (or right-click the canvas → **Add checklist here**). Type a row and press `Enter` for the next one; `Backspace` on an empty row removes it. Click a box to cross a row off. Double-click a row or the title to edit it. Right-click for **Check all**, **Uncheck all** and **Remove checked items** |
 | Draw | Second toolbar: select (`V`), free draw (`P`), highlighter (`H`), line (`L`), arrow (`A`), rectangle (`R`), ellipse (`O`), eraser (`E`). `Shift` snaps lines/arrows to 45° and makes squares/circles. `Esc` returns to select |
 | Stroke style | Pick a color, width or dashed. With drawings selected, the change applies to them |
 | Edit drawings | Select a drawing to move it, drag its corners to resize, or drag the ends of a line/arrow |
@@ -99,6 +100,9 @@ Click **Connect Claude** in the sidebar for one-click setup:
 | `add_text` | Write a note (markdown supported). `near_item_id` places it next to a screenshot |
 | `update_text` | Replace or append text, change formatting or position |
 | `add_image` | Place an image from a file path or base64 |
+| `add_checklist` | Create a checklist with a title and rows |
+| `check_items` | Cross rows off (or uncheck them) by number, id or text. Rows Claude checks get a "Claude" tag |
+| `edit_checklist` | Rename a checklist, add, rename or remove rows |
 | `add_shape` | Draw an arrow, line, rectangle or ellipse, e.g. to point at a bug in a screenshot |
 | `move_item`, `set_image_caption`, `delete_item` | Arrange and tidy up |
 

@@ -156,6 +156,37 @@ const json = (result) => JSON.parse(result.content[0].text);
     assert.strictEqual(bad.isError, true);
     await call(mcp, 'delete_item', { game: 'Racer', board: 'Bugs', item_id: r.added.id });
   });
+  await test('checklists: create, check off by number/text/id, uncheck, edit, search, ambiguity errors', async () => {
+    const add = json(await call(mcp, 'add_checklist', { game: 'Racer', board: 'Bugs', title: 'Loader fixes', items: ['Head turns with bucket', 'Smooth the turn (no snapping)', 'Fix bucket clipping'] }));
+    const c = add.added;
+    assert.strictEqual(c.type, 'checklist');
+    assert.strictEqual(c.progress, '0/3 done');
+    assert.strictEqual(c.author, 'claude');
+    let r = json(await call(mcp, 'check_items', { game: 'Racer', board: 'Bugs', item_id: c.id, rows: [1, 'clipping'] }));
+    assert.deepStrictEqual(r.checked, ['Head turns with bucket', 'Fix bucket clipping']);
+    assert.strictEqual(r.checklist.progress, '2/3 done');
+    assert.strictEqual(r.checklist.rows[0].done_by, 'claude');
+    r = json(await call(mcp, 'check_items', { game: 'Racer', board: 'Bugs', item_id: c.id, rows: [c.rows[1].id, '1'] }));
+    assert.deepStrictEqual(r.checked, ['Smooth the turn (no snapping)']);
+    assert.strictEqual(r.unchanged, 1);
+    r = json(await call(mcp, 'check_items', { game: 'Racer', board: 'Bugs', item_id: c.id, rows: ['Head turns with bucket'], done: false }));
+    assert.strictEqual(r.checklist.progress, '2/3 done');
+    assert.strictEqual(r.checklist.rows[0].done_by, undefined);
+    const amb = await call(mcp, 'check_items', { game: 'Racer', board: 'Bugs', item_id: c.id, rows: ['bucket'] });
+    assert.strictEqual(amb.isError, true);
+    assert.ok(/several rows/.test(amb.content[0].text));
+    const missing = await call(mcp, 'check_items', { game: 'Racer', board: 'Bugs', item_id: c.id, rows: [9] });
+    assert.ok(missing.isError && /does not exist/.test(missing.content[0].text));
+    const e = json(await call(mcp, 'edit_checklist', { game: 'Racer', board: 'Bugs', item_id: c.id, title: 'Loader polish', add_items: ['Playtest'], rename_rows: [{ row: 3, text: 'Fix bucket clipping on slopes' }], remove_rows: ['Smooth'] }));
+    assert.strictEqual(e.updated.title, 'Loader polish');
+    assert.deepStrictEqual(e.updated.rows.map((x) => x.text), ['Head turns with bucket', 'Fix bucket clipping on slopes', 'Playtest']);
+    assert.strictEqual(e.updated.progress, '1/3 done');
+    const sr = json(await call(mcp, 'search_boards', { query: 'slopes' }));
+    assert.strictEqual(sr.count, 1);
+    const notChecklist = await call(mcp, 'check_items', { game: 'Racer', board: 'Bugs', item_id: json(await call(mcp, 'get_board', { game: 'Racer', board: 'Bugs' })).items.find((i) => i.type === 'image').id, rows: [1] });
+    assert.ok(notChecklist.isError && /not a checklist/.test(notChecklist.content[0].text));
+    await call(mcp, 'delete_item', { game: 'Racer', board: 'Bugs', item_id: c.id });
+  });
   await test('tool errors come back as isError results', async () => {
     const r = await call(mcp, 'get_board', { game: 'Nope', board: 'x' });
     assert.strictEqual(r.isError, true);
@@ -296,6 +327,19 @@ const json = (result) => JSON.parse(result.content[0].text);
     assert.ok(!fs.existsSync(path.join(root, '..', 'evil.exe')));
   });
 
+  await test('checklists survive export/import, hostile checklist data is cleaned', () => {
+    const src = new BoardStore(tmpRoot());
+    src.createGame('G'); src.createBoard('G', 'B');
+    src.applyPatch('G', 'B', { upserts: [{ id: 'c1', type: 'checklist', x: 0, y: 0, w: 300, h: 100, title: 'Todo', rows: [{ id: 'a', text: 'one', done: true, doneBy: 'claude', doneAt: '2026-11-01T00:00:00Z' }, { id: 'b', text: 'two', done: false }] }] }, 't');
+    const p = transfer.parseExport(transfer.exportToBuffer(src, 'G', ['B'], '1'));
+    const c = p.boards[0].items[0];
+    assert.strictEqual(c.type, 'checklist');
+    assert.deepStrictEqual(c.rows.map((r) => [r.text, r.done, r.doneBy]), [['one', true, 'claude'], ['two', false, undefined]]);
+    const hostile = transfer.cleanItem({ type: 'checklist', title: '<img src=x onerror=alert(1)>', rows: [{ text: 'ok', done: 'yes', doneBy: 'admin' }, 'junk', { text: '' }, null], style: { color: 'url(x)' } }, new Map());
+    assert.strictEqual(hostile.title, '<img src=x onerror=alert(1)>', 'kept as plain text; the app only ever renders it as text');
+    assert.deepStrictEqual(hostile.rows.map((r) => [r.text, r.done]), [['ok', false]]);
+    assert.deepStrictEqual(hostile.style, {});
+  });
   await test('non-exports and future versions are rejected', () => {
     assert.throws(() => transfer.parseExport(Buffer.from('MZ\x90\x00 not json')), /not a Game Development Board export/);
     assert.throws(() => transfer.parseExport(Buffer.from('{"hello":1}')), /not a Game Development Board export/);

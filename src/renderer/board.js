@@ -160,6 +160,8 @@
       this.items = new Map(data.items.map((it) => [it.id, it]));
       this.selected.clear();
       this.editingId = null;
+      this.clEdit = null;
+      this.clSession = null;
       this.dirty.clear();
       this.deleted.clear();
       this.undoStack = [];
@@ -177,6 +179,7 @@
     }
 
     async close() {
+      if (this.clEdit) this.commitChecklistEdit();
       await this.flush();
       this.loadToken++;
       this.game = null;
@@ -225,7 +228,7 @@
 
     _measure(it) {
       const el = this.els.get(it.id);
-      if (el && it.type === 'text') {
+      if (el && (it.type === 'text' || it.type === 'checklist')) {
         const h = el.offsetHeight;
         if (h) it.h = h;
       }
@@ -282,6 +285,7 @@
       for (const [id, it] of incoming) {
         if (this.dirty.has(id) || this.deleted.has(id)) continue;
         if (id === this.editingId) continue;
+        if (this.clEdit && this.clEdit.id === id) continue; // don't rebuild under the caret
         const local = this.items.get(id);
         if (!local) added.push(id);
         else if (JSON.stringify(local) !== JSON.stringify(it)) changed.push(id);
@@ -290,7 +294,7 @@
         this._renderItem(it, true);
       }
       for (const id of [...this.items.keys()]) {
-        if (!incoming.has(id) && !this.dirty.has(id) && id !== this.editingId) {
+        if (!incoming.has(id) && !this.dirty.has(id) && id !== this.editingId && !(this.clEdit && this.clEdit.id === id)) {
           this.items.delete(id);
           this.selected.delete(id);
           const el = this.els.get(id);
@@ -462,6 +466,8 @@
           const content = el.firstChild;
           content.addEventListener('input', () => this._onTextInput(it.id));
           content.addEventListener('focusout', (e) => this._onTextBlur(it.id, e));
+        } else if (it.type === 'checklist') {
+          el.innerHTML = '<div class="cl-card"></div><div class="move-grip" data-handle="move" title="Drag to move"></div><div class="handle e" data-handle="e"></div>';
         } else if (it.type === 'draw') {
           el.innerHTML = `<svg xmlns="${SVG_NS}"><path class="hit"/><path class="stroke"/></svg>`;
         } else {
@@ -502,6 +508,8 @@
         const content = el.firstChild;
         if ((full || created) && this.editingId !== it.id) content.innerHTML = sanitizeNoteHtml(it.html);
         this._applyTextStyle(el, content, it.style || {});
+      } else if (it.type === 'checklist') {
+        this._renderChecklist(el, it, full || created);
       } else if (it.type === 'draw') {
         this._renderDraw(el, it);
       } else if (it.type === 'image') {
@@ -516,6 +524,250 @@
         } else if (cap) cap.remove();
       }
       return el;
+    }
+
+    // ================= checklists =================
+    _renderChecklist(el, it, full) {
+      const card = el.querySelector('.cl-card');
+      this._applyTextStyle(el, card, it.style || {});
+      const editingThis = this.clEdit && this.clEdit.id === it.id;
+      if (!full && card.childNodes.length) {
+        if (!editingThis) this._updateChecklistProgress(card, it);
+        return;
+      }
+      if (editingThis) return; // never rebuild under the caret
+      card.textContent = '';
+      const head = document.createElement('div');
+      head.className = 'cl-head';
+      const title = document.createElement('div');
+      title.className = 'cl-title';
+      title.dataset.key = 'title';
+      title.spellcheck = true;
+      title.textContent = it.title || '';
+      const prog = document.createElement('div');
+      prog.className = 'cl-progress';
+      head.append(title, prog);
+      card.appendChild(head);
+      for (const row of it.rows || []) {
+        const r = document.createElement('div');
+        r.className = `cl-row${row.done ? ' done' : ''}`;
+        r.dataset.row = row.id;
+        const box = document.createElement('button');
+        box.className = 'cl-box';
+        box.title = row.done ? 'Mark as not done' : 'Mark as done';
+        box.innerHTML = '<svg viewBox="0 0 16 16"><path d="M3.5 8.5l3 3 6-7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+        const text = document.createElement('div');
+        text.className = 'cl-text';
+        text.dataset.key = row.id;
+        text.spellcheck = true;
+        text.textContent = row.text || '';
+        r.append(box, text);
+        if (row.done && row.doneBy === 'claude') {
+          const by = document.createElement('span');
+          by.className = 'cl-by';
+          by.textContent = 'Claude';
+          by.title = row.doneAt ? `Checked off by Claude ${new Date(row.doneAt).toLocaleString()}` : 'Checked off by Claude';
+          r.appendChild(by);
+        }
+        card.appendChild(r);
+      }
+      const add = document.createElement('div');
+      add.className = 'cl-add';
+      add.textContent = '+ Add item';
+      card.appendChild(add);
+      this._updateChecklistProgress(card, it);
+      for (const ed of card.querySelectorAll('.cl-title, .cl-text')) {
+        ed.addEventListener('focusout', () => setTimeout(() => {
+          if (this.clEdit && this.clEdit.el === ed && document.activeElement !== ed) {
+            const active = document.activeElement;
+            if (active && active.closest && active.closest('#toolbar')) return;
+            this.commitChecklistEdit();
+          }
+        }, 0));
+      }
+    }
+
+    _updateChecklistProgress(card, it) {
+      const prog = card.querySelector('.cl-progress');
+      if (!prog) return;
+      const rows = it.rows || [];
+      const done = rows.filter((r) => r.done).length;
+      prog.textContent = rows.length ? `${done}/${rows.length}` : '';
+      prog.classList.toggle('complete', rows.length > 0 && done === rows.length);
+    }
+
+    addChecklist(pos, { title = 'Checklist', rows = [''], edit = true } = {}) {
+      if (this.editingId) this.stopEditing();
+      if (this.clEdit) this.commitChecklistEdit();
+      this.checkpoint();
+      const it = {
+        id: uid('chk'), type: 'checklist', x: Math.round(pos.x), y: Math.round(pos.y), w: 300, h: 0,
+        title, rows: rows.map((t) => ({ id: uid('r'), text: t, done: false })),
+        style: {}, author: 'user', z: this._maxZ() + 1, createdAt: now(), updatedAt: now(),
+      };
+      this.items.set(it.id, it);
+      this._renderItem(it, true);
+      this._markDirty(it.id);
+      this._updateHint();
+      if (edit && it.rows[0]) this.startChecklistEdit(it.id, it.rows[0].id, { noCheckpoint: true });
+      else this.select([it.id]);
+      return it;
+    }
+
+    toggleChecklistRow(id, rowId) {
+      const it = this.items.get(id);
+      const row = it && (it.rows || []).find((r) => r.id === rowId);
+      if (!row) return;
+      this.checkpoint();
+      row.done = !row.done;
+      if (row.done) { row.doneBy = 'user'; row.doneAt = now(); } else { delete row.doneBy; delete row.doneAt; }
+      it.updatedAt = now();
+      this._renderItem(it, true);
+      this._markDirty(id);
+    }
+
+    setAllChecklistRows(id, done) {
+      const it = this.items.get(id);
+      if (!it) return;
+      this.checkpoint();
+      for (const row of it.rows || []) {
+        if (!!row.done === done) continue;
+        row.done = done;
+        if (done) { row.doneBy = 'user'; row.doneAt = now(); } else { delete row.doneBy; delete row.doneAt; }
+      }
+      it.updatedAt = now();
+      this._renderItem(it, true);
+      this._markDirty(id);
+    }
+
+    removeCheckedRows(id) {
+      const it = this.items.get(id);
+      if (!it) return;
+      this.checkpoint();
+      it.rows = (it.rows || []).filter((r) => !r.done);
+      it.updatedAt = now();
+      this._renderItem(it, true);
+      this._markDirty(id);
+    }
+
+    addChecklistRow(id, afterRowId, text = '') {
+      const it = this.items.get(id);
+      if (!it) return null;
+      const row = { id: uid('r'), text, done: false };
+      it.rows = it.rows || [];
+      const idx = afterRowId ? it.rows.findIndex((r) => r.id === afterRowId) : -1;
+      if (afterRowId === 'title') it.rows.unshift(row);
+      else if (idx >= 0) it.rows.splice(idx + 1, 0, row);
+      else it.rows.push(row);
+      it.updatedAt = now();
+      this._renderItem(it, true);
+      this._markDirty(id);
+      return row;
+    }
+
+    startChecklistEdit(id, key, { noCheckpoint = false, atStart = false } = {}) {
+      if (this.editingId) this.stopEditing();
+      if (this.clEdit && !(this.clEdit.id === id && this.clEdit.key === key)) this.commitChecklistEdit({ keepCheckpoint: this.clEdit.id === id });
+      const itemEl = this.els.get(id);
+      if (!itemEl) return;
+      const el = [...itemEl.querySelectorAll('[data-key]')].find((n) => n.dataset.key === key);
+      if (!el) return;
+      const sameItemSession = this.clSession === id;
+      if (!noCheckpoint && !sameItemSession) this.checkpoint();
+      this.clSession = id;
+      this.clEdit = { id, key, el };
+      this.selected = new Set([id]);
+      el.contentEditable = 'plaintext-only';
+      el.focus({ preventScroll: true });
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      range.collapse(atStart);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      itemEl.classList.add('cl-editing');
+      this._applySelectionClasses();
+      this._selectionChanged();
+    }
+
+    /** Save the text being edited in a checklist. Empty rows are removed. */
+    commitChecklistEdit({ keepCheckpoint = false } = {}) {
+      const ed = this.clEdit;
+      if (!ed) return;
+      this.clEdit = null;
+      ed.el.contentEditable = 'false';
+      const itemEl = this.els.get(ed.id);
+      if (itemEl) itemEl.classList.remove('cl-editing');
+      if (!keepCheckpoint) this.clSession = null;
+      const it = this.items.get(ed.id);
+      if (!it) return;
+      const text = ed.el.textContent.replace(/\s+/g, ' ').trim();
+      let changed = false;
+      if (ed.key === 'title') {
+        const t = text || 'Checklist';
+        if (t !== it.title) { it.title = t; changed = true; }
+      } else {
+        const idx = (it.rows || []).findIndex((r) => r.id === ed.key);
+        if (idx >= 0) {
+          if (!text) { it.rows.splice(idx, 1); changed = true; } else if (it.rows[idx].text !== text) { it.rows[idx].text = text; changed = true; }
+        }
+      }
+      if (changed) { it.updatedAt = now(); this._markDirty(it.id); }
+      if (!keepCheckpoint && !changed && this.undoStack.length) {
+        const last = this.undoStack[this.undoStack.length - 1];
+        const before = last.find((x) => x.id === it.id);
+        if (before && JSON.stringify(before) === JSON.stringify(it)) this.undoStack.pop();
+      }
+      window.getSelection().removeAllRanges();
+      this._renderItem(it, true);
+      this._selectionChanged();
+    }
+
+    _checklistKey(e) {
+      const ed = this.clEdit;
+      const it = this.items.get(ed.id);
+      if (!it) return;
+      const text = ed.el.textContent;
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        if (ed.key === 'title') {
+          this.commitChecklistEdit({ keepCheckpoint: true });
+          const first = (it.rows || [])[0];
+          if (first) this.startChecklistEdit(it.id, first.id, { atStart: true });
+          else { const r = this.addChecklistRow(it.id, null); this.startChecklistEdit(it.id, r.id); }
+          return;
+        }
+        if (!text.trim()) { this.commitChecklistEdit(); this.select([it.id]); return; }
+        const key = ed.key;
+        this.commitChecklistEdit({ keepCheckpoint: true });
+        const r = this.addChecklistRow(it.id, key);
+        if (r) this.startChecklistEdit(it.id, r.id);
+        return;
+      }
+      if (e.key === 'Backspace' && ed.key !== 'title' && !text) {
+        e.preventDefault();
+        const idx = it.rows.findIndex((r) => r.id === ed.key);
+        const prev = idx > 0 ? it.rows[idx - 1].id : 'title';
+        this.commitChecklistEdit({ keepCheckpoint: true }); // removes the empty row
+        this.startChecklistEdit(it.id, prev);
+        return;
+      }
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        const keys = ['title', ...(it.rows || []).map((r) => r.id)];
+        const i = keys.indexOf(ed.key) + (e.key === 'ArrowUp' ? -1 : 1);
+        if (i >= 0 && i < keys.length) {
+          e.preventDefault();
+          const target = keys[i];
+          this.commitChecklistEdit({ keepCheckpoint: true });
+          this.startChecklistEdit(it.id, target);
+        }
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        this.commitChecklistEdit();
+        this.select([it.id]);
+      }
     }
 
     _renderDraw(el, it) {
@@ -572,6 +824,7 @@
     // ================= drawing tools =================
     setTool(tool) {
       if (this.editingId) this.stopEditing();
+      if (this.clEdit) this.commitChecklistEdit();
       this.tool = tool;
       this.wrap.classList.toggle('tool-draw', DRAW_TOOLS.includes(tool));
       this.wrap.classList.toggle('tool-eraser', tool === 'eraser');
@@ -745,9 +998,14 @@
       return [...this.selected].map((id) => this.items.get(id)).filter((it) => it && it.type === 'text');
     }
 
+    /** Items the formatting toolbar applies to as a whole (notes and checklists). */
+    selectedStyleItems() {
+      return [...this.selected].map((id) => this.items.get(id)).filter((it) => it && (it.type === 'text' || it.type === 'checklist'));
+    }
+
     _selectionChanged() {
       this.cb.onSelectionChange && this.cb.onSelectionChange({
-        textItems: this.selectedTextItems(),
+        textItems: this.selectedStyleItems(),
         drawItems: this.selectedDrawItems(),
         count: this.selected.size,
         editing: !!this.editingId,
@@ -858,6 +1116,21 @@
         }
       }
       const text = cd ? cd.getData('text/plain') : '';
+      if (this.clEdit) {
+        e.preventDefault();
+        const lines = String(text).split(/\r?\n/).map((l) => l.replace(/^\s*([-*•]|\[[ xX]?\])\s*/, '').trim()).filter(Boolean);
+        if (!lines.length) return;
+        document.execCommand('insertText', false, lines[0]);
+        if (lines.length > 1 && this.clEdit.key !== 'title') {
+          // Pasting several lines into a row adds one row per line.
+          const id = this.clEdit.id;
+          let after = this.clEdit.key;
+          this.commitChecklistEdit({ keepCheckpoint: true });
+          for (const l of lines.slice(1)) after = this.addChecklistRow(id, after, l).id;
+          this.startChecklistEdit(id, after);
+        }
+        return;
+      }
       const editingEl = this.editingId && this.els.get(this.editingId);
 
       if (editingEl && text) {
@@ -1034,7 +1307,7 @@
         this._trackSelection();
         return;
       }
-      const targets = this.selectedTextItems();
+      const targets = this.selectedStyleItems();
       if (!targets.length) return;
       this.checkpoint();
       const first = targets[0].style || {};
@@ -1087,7 +1360,7 @@
       for (const id of this.selected) {
         const src = this.items.get(id);
         if (!src) continue;
-        const it = { ...clone(src), id: uid({ text: 'txt', image: 'img', draw: 'drw' }[src.type] || 'itm'), x: src.x + 24, y: src.y + 24, z: ++z, author: 'user', createdAt: now(), updatedAt: now() };
+        const it = { ...clone(src), id: uid({ text: 'txt', image: 'img', draw: 'drw', checklist: 'chk' }[src.type] || 'itm'), x: src.x + 24, y: src.y + 24, z: ++z, author: 'user', createdAt: now(), updatedAt: now() };
         delete it.editedBy;
         this.items.set(it.id, it);
         this._renderItem(it, true);
@@ -1132,7 +1405,11 @@
         toast('Image copied to clipboard');
         return;
       }
-      const text = items.filter((i) => i.type === 'text').map((i) => i.text || '').join('\n\n');
+      const text = items.map((i) => {
+        if (i.type === 'text') return i.text || '';
+        if (i.type === 'checklist') return [i.title, ...(i.rows || []).map((r) => `${r.done ? '[x]' : '[ ]'} ${r.text}`)].join('\n');
+        return '';
+      }).filter(Boolean).join('\n\n');
       if (text) { await api.writeClipboardText(text); toast('Text copied'); }
     }
 
@@ -1149,6 +1426,11 @@
         const itemEl = e.target.closest('.item');
         if (!itemEl) return;
         const it = this.items.get(itemEl.dataset.id);
+        if (it && it.type === 'checklist') {
+          const keyEl = e.target.closest('[data-key]');
+          if (keyEl && !(this.clEdit && this.clEdit.el === keyEl)) this.startChecklistEdit(it.id, keyEl.dataset.key);
+          return;
+        }
         if (it && it.type === 'text' && this.editingId !== it.id) this.startEditing(it.id, e.clientX, e.clientY);
         else if (it && it.type === 'image') api.openImage(this.game, this.board, it.src).catch((err) => toast(err.message, 'error'));
       });
@@ -1255,6 +1537,31 @@
         return;
       }
 
+      // Checklists: checkboxes, "+ Add item", and the row being edited.
+      if (itemEl && itemEl.classList.contains('item-checklist')) {
+        const id = itemEl.dataset.id;
+        if (this.clEdit && this.clEdit.el.contains(e.target)) return; // place the caret
+        const box = e.target.closest('.cl-box');
+        if (box) {
+          e.preventDefault();
+          if (this.clEdit) this.commitChecklistEdit();
+          if (this.editingId) this.stopEditing();
+          this.toggleChecklistRow(id, box.closest('.cl-row').dataset.row);
+          return;
+        }
+        if (e.target.closest('.cl-add')) {
+          e.preventDefault();
+          const keep = this.clEdit && this.clEdit.id === id;
+          if (this.clEdit) this.commitChecklistEdit({ keepCheckpoint: keep });
+          if (!keep) this.checkpoint();
+          this.clSession = id;
+          const r = this.addChecklistRow(id, null);
+          this.startChecklistEdit(id, r.id, { noCheckpoint: true });
+          return;
+        }
+      }
+      if (this.clEdit) this.commitChecklistEdit();
+
       if (itemEl) {
         const id = itemEl.dataset.id;
         // Clicking inside the note being edited: let the browser place the caret / select text.
@@ -1267,7 +1574,8 @@
           return;
         }
         if (!this.selected.has(id)) this.select([id]);
-        this._startMove(e, wp, { clickToEdit: wasSelected ? id : null });
+        const keyEl = e.target.closest('.item-checklist [data-key]');
+        this._startMove(e, wp, { clickToEdit: wasSelected ? id : null, clKey: keyEl ? keyEl.dataset.key : null });
         return;
       }
 
@@ -1409,6 +1717,7 @@
         } else if (d.clickToEdit) {
           const it = this.items.get(d.clickToEdit);
           if (it && it.type === 'text') this.startEditing(it.id, e.clientX, e.clientY);
+          else if (it && it.type === 'checklist' && d.clKey) this.startChecklistEdit(it.id, d.clKey);
         }
         return;
       }
@@ -1428,6 +1737,7 @@
     _onKeyDown(e) {
       if (!this.game || window.UI.modalOpen) return;
       const t = e.target;
+      if (this.clEdit && t === this.clEdit.el) { this._checklistKey(e); return; }
       const inEditor = this.editingId && t && t.closest && t.closest('.text-content');
       if (inEditor) {
         if (e.key === 'Escape') { e.preventDefault(); const id = this.editingId; this.stopEditing(); if (this.items.has(id)) this.select([id]); }
@@ -1458,7 +1768,9 @@
       if (e.key === 'Escape') { this.clearSelection(); return; }
       if (e.key === 'Enter' || e.key === 'F2') {
         const only = this.selectedTextItems();
-        if (only.length === 1 && this.selected.size === 1) { e.preventDefault(); this.startEditing(only[0].id); }
+        if (only.length === 1 && this.selected.size === 1) { e.preventDefault(); this.startEditing(only[0].id); return; }
+        const sel = this.items.get([...this.selected][0]);
+        if (this.selected.size === 1 && sel && sel.type === 'checklist') { e.preventDefault(); this.startChecklistEdit(sel.id, 'title'); }
         return;
       }
       const step = e.shiftKey ? 10 : 1;
@@ -1472,6 +1784,7 @@
       if (!this.game) return;
       const itemEl = e.target.closest('.item');
       if (itemEl && this.editingId === itemEl.dataset.id && e.target.closest('.text-content')) return; // native spellcheck menu
+      if (this.clEdit && this.clEdit.el.contains(e.target)) return; // native spellcheck menu
       e.preventDefault();
       this.pointer = this.screenToWorld(e.clientX, e.clientY);
       this.pointerInside = true;
@@ -1482,6 +1795,10 @@
         const isImage = it.type === 'image' && this.selected.size === 1;
         contextMenu(e.clientX, e.clientY, [
           it.type === 'text' && this.selected.size === 1 && { label: 'Edit text', kbd: 'Enter', action: () => this.startEditing(id) },
+          it.type === 'checklist' && this.selected.size === 1 && { label: 'Add item', action: () => { this.checkpoint(); this.clSession = id; const r = this.addChecklistRow(id, null); this.startChecklistEdit(id, r.id, { noCheckpoint: true }); } },
+          it.type === 'checklist' && this.selected.size === 1 && { label: 'Check all', action: () => this.setAllChecklistRows(id, true) },
+          it.type === 'checklist' && this.selected.size === 1 && { label: 'Uncheck all', action: () => this.setAllChecklistRows(id, false) },
+          it.type === 'checklist' && this.selected.size === 1 && (it.rows || []).some((r) => r.done) && { label: 'Remove checked items', action: () => this.removeCheckedRows(id) },
           isImage && { label: 'Copy image', kbd: 'Ctrl+C', action: () => this.copySelected() },
           isImage && { label: 'Open image', action: () => api.openImage(this.game, this.board, it.src) },
           isImage && { label: 'Show in folder', action: () => api.showImageInFolder(this.game, this.board, it.src) },
@@ -1498,6 +1815,7 @@
         const wp = this.pointer;
         contextMenu(e.clientX, e.clientY, [
           { label: 'Add text here', action: () => this.addText({ x: wp.x, y: wp.y }) },
+          { label: 'Add checklist here', action: () => this.addChecklist({ x: wp.x, y: wp.y }) },
           { label: 'Paste here', kbd: 'Ctrl+V', action: () => this.pasteFromSystem().catch((err) => toast(err.message, 'error')) },
           { label: 'Add image from file…', action: () => window.App.pickImages() },
           'sep',

@@ -246,6 +246,25 @@ function cleanItem(raw, imageSrcs) {
     if (cap) it.caption = cap;
     return it;
   }
+  if (raw.type === 'checklist') {
+    const rows = [];
+    for (const r of Array.isArray(raw.rows) ? raw.rows.slice(0, 1000) : []) {
+      if (!r || typeof r !== 'object' || Array.isArray(r)) continue;
+      const text = str(r.text, 2000).replace(/\s+/g, ' ').trim();
+      if (!text) continue;
+      const row = { id: newId('r'), text, done: r.done === true };
+      if (row.done) {
+        row.doneBy = r.doneBy === 'claude' ? 'claude' : 'user';
+        row.doneAt = isoDate(r.doneAt);
+      }
+      rows.push(row);
+    }
+    const style = cleanTextStyle(raw.style);
+    return {
+      id: newId('chk'), type: 'checklist', ...base, w: Math.max(120, base.w || 300),
+      title: str(raw.title, 500).replace(/\s+/g, ' ').trim() || 'Checklist', rows, style,
+    };
+  }
   if (raw.type === 'draw') {
     if (!DRAW_KINDS.has(raw.kind)) return null;
     const pts = Array.isArray(raw.points) ? raw.points.slice(0, LIMITS.points) : [];
